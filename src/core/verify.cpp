@@ -1857,7 +1857,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || (ss.k != 10 && ss.k != 8) || g.ssm_state_size != 128 ||
+    const bool w1_k = std::getenv("STRATA_W1_TOP_K") && g.family == strata::ModelFamily::Qwen4Exp &&
+        (ss.k == 4 || ss.k == 6 || ss.k == 12 || ss.k == 16);
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || (ss.k != 10 && ss.k != 8 && !w1_k) || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -4071,6 +4073,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+        } else if (dec_batch && K != 8 && std::getenv("STRATA_W1_TOP_K") && g.family == strata::ModelFamily::Qwen4Exp) {
+            if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, err))
+                return false;
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {
             // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
