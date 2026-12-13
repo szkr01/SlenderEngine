@@ -17,7 +17,7 @@ from .engine import ContextLengthExceededError, EngineEvent, parse_context_overf
 from .parsers import Detokenizer, OutputParser, ParsedEvent, StopHoldback, ToolCall
 
 _SAMPLING_FIELDS = (
-    "temperature", "top_p", "top_k", "min_p", "seed",
+    "temperature", "post_thinking_temperature", "top_p", "top_k", "min_p", "seed",
     "repeat_penalty", "repetition_penalty", "frequency_penalty", "presence_penalty",
     "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n",
     "repeat_last_n", "logprobs", "logit_bias",

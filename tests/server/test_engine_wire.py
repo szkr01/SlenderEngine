@@ -570,3 +570,31 @@ async def test_info_warming_state_and_status_endpoint(tmp_path: Path):
     await eng.unload()
     assert eng.warming is False
     assert eng.vram_info == {}
+
+
+@pytest.mark.asyncio
+async def test_post_thinking_temperature_keeps_prefix(tmp_path: Path):
+    from types import SimpleNamespace
+
+    log_file = tmp_path / "split.log"
+    eng = AsyncEngineSupervisor()
+    await eng.load({}, argv_override=_mock_argv("--reply-tokens=20,21,22,23", f"--log-file={log_file}"))
+    eng.formatter = SimpleNamespace(tokenizer=SimpleNamespace(ids={"<think>": 19, "</think>": 21}), eos_ids={2})
+    try:
+        events = [ev async for ev in eng.generate(
+            [1, 19], max_tokens=5, sampling={"temperature": 0.9, "post_thinking_temperature": 0.3},
+            eos_ids={2}, request_id="split",
+        )]
+        assert [ev.token_id for ev in events if ev.kind == "token"] == [20, 21, 20, 21, 22]
+        assert len([ev for ev in events if ev.kind == "done"]) == 1
+        assert events[-1].stats["post_thinking_temperature"] == 0.3
+        wire = [line for line in log_file.read_text().splitlines() if line.startswith("GEN ")]
+        assert wire == ["GEN 5 temperature=0.9 1,19", "GEN 3 temperature=0.3 pen_from=1 1,19,20,21"]
+
+        events = [ev async for ev in eng.generate(
+            [1, 19, 21], max_tokens=1, sampling={"temperature": 0.9, "post_thinking_temperature": 0.3}, eos_ids={2},
+        )]
+        assert [ev.token_id for ev in events if ev.kind == "token"] == [20]
+        assert "GEN 1 temperature=0.3 1,19,21" in log_file.read_text()
+    finally:
+        await eng.unload()

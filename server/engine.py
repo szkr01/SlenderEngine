@@ -1046,6 +1046,71 @@ class AsyncEngineSupervisor:
     async def generate(self, prompt_ids: list[int], *, max_tokens: int = 512, sampling: dict[str, Any] | None = None,
                        media_spec: str | None = None, img_keys: list[str] | None = None,
                        eos_ids: list[int] | set[int] | None = None, request_id: str | None = None) -> AsyncIterator[EngineEvent]:
+        """Optionally switch temperature after Qwen's reasoning delimiter, retaining the token prefix."""
+        params = dict(sampling or {})
+        answer_temp = params.pop("post_thinking_temperature", None)
+        tokenizer = self.formatter.tokenizer if answer_temp is not None and self.formatter else None
+        open_id = tokenizer.ids.get("<think>") if tokenizer else None
+        close_id = tokenizer.ids.get("</think>") if tokenizer else None
+        opts = dict(media_spec=media_spec, img_keys=img_keys, request_id=request_id)
+        stop_ids = set(eos_ids) if eos_ids is not None else set(self.formatter.eos_ids if self.formatter else ())
+        if answer_temp is not None and prompt_ids and close_id is not None and prompt_ids[-1] == close_id:
+            params["temperature"] = float(answer_temp)
+        if (answer_temp is None or not prompt_ids or open_id is None or close_id is None
+                or prompt_ids[-1] != open_id or close_id in stop_ids):
+            async with contextlib.aclosing(self._generate_once(prompt_ids, max_tokens=max_tokens, sampling=params,
+                                                               eos_ids=eos_ids, **opts)) as gen:
+                async for ev in gen:
+                    yield ev
+            return
+
+        # Stop exactly at the delimiter even if a speculative window verified
+        # extra tokens. Replay only the correct prefix via the engine's cache.
+        generated = []
+        first_done = None
+        async with contextlib.aclosing(self._generate_once(
+            prompt_ids, max_tokens=max_tokens, sampling=params, eos_ids=stop_ids | {close_id}, **opts
+        )) as gen:
+            async for ev in gen:
+                if ev.kind == "token":
+                    generated.append(ev.token_id)
+                if ev.kind == "done":
+                    first_done = ev
+                else:
+                    yield ev
+        if first_done is None:
+            return
+        if first_done.stats.get("stop_token_id") != close_id:
+            yield first_done
+            return
+
+        generated.append(close_id)
+        yield EngineEvent("token", token_id=close_id)
+        remaining = max(1, int(max_tokens)) - len(generated)
+        if remaining <= 0:
+            yield EngineEvent("done", finish_reason="length", stats={**first_done.stats, "produced": len(generated)})
+            return
+        params["temperature"] = float(answer_temp)
+        params.setdefault("pen_from", len(prompt_ids) - 1)
+        async with contextlib.aclosing(self._generate_once(
+            prompt_ids + generated, max_tokens=remaining, sampling=params, eos_ids=stop_ids, **opts
+        )) as gen:
+            async for ev in gen:
+                if ev.kind == "done":
+                    stats = dict(ev.stats)
+                    for key in ("prompt_ms", "decode_ms", "drafts_accepted", "drafts_offered"):
+                        stats[key] = first_done.stats.get(key, 0) + stats.get(key, 0)
+                    stats["cached_tokens"] = first_done.stats.get("cached_tokens", 0)
+                    stats["prompt_tokens"] = len(prompt_ids)
+                    stats["produced"] = len(generated) + stats.get("produced", 0)
+                    stats["post_thinking_temperature"] = params["temperature"]
+                    yield dataclasses.replace(ev, stats=stats)
+                elif ev.kind != "pp":
+                    yield ev
+
+    async def _generate_once(self, prompt_ids: list[int], *, max_tokens: int = 512, sampling: dict[str, Any] | None = None,
+                       media_spec: str | None = None, img_keys: list[str] | None = None,
+                       eos_ids: list[int] | set[int] | None = None, request_id: str | None = None) -> AsyncIterator[EngineEvent]:
         if not self.loaded:
             raise RuntimeError("No model is currently loaded")
         if not prompt_ids:
@@ -1171,6 +1236,7 @@ class AsyncEngineSupervisor:
             yield EngineEvent("done", finish_reason=final_reason, stats={
                 "produced": len(gen_ids), "prompt_tokens": len(prompt_ids),
                 "cached_tokens": req.reused_tokens, "prompt_ms": req.prompt_ms, "decode_ms": req.decode_ms, **final_stats,
+                "stop_token_id": ev.token_id,
             })
         except BaseException:
             if finished_at is None:
@@ -1222,7 +1288,7 @@ class AsyncEngineSupervisor:
                 "completion_tokens": comp_tokens, "elapsed_ms": elapsed_ms,
                 "prompt_ms": round(prompt_ms, 1), "decode_ms": round(decode_ms, 1),
                 "prefill_tok_s": prefill_tok_s, "decode_tok_s": decode_tok_s,
-                "finish_reason": final_reason, "ts": time.time(),
+                "finish_reason": final_reason, "temperature": params.get("temperature"), "ts": time.time(),
             })
 
     async def _drain(self, req: _InFlight, timeout: float = 5.0) -> None:
