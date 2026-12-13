@@ -64,6 +64,52 @@ namespace {
 
 constexpr int RT_MAX_THREADS = 512;
 
+// Experimental Qwen4 top-k router. Rank max(k,8) experts, emit only k,
+// and normalize their probability mass relative to the training top-8.
+__global__ void w1_route(const float* logits, int n_tokens, int ne, int k,
+                         bool correct, int* ids, float* weights) {
+    const int t = blockIdx.x * 8 + threadIdx.y;
+    if (t >= n_tokens) return;
+    const int lane = threadIdx.x;
+    float v[16], mx = -INFINITY;
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + 32 * j;
+        v[j] = e < ne ? logits[(size_t)t * ne + e] : -INFINITY;
+        mx = fmaxf(mx, v[j]);
+    }
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    float total = 0.f;
+    for (int j = 0; j < 16; ++j) { v[j] = expf(v[j] - mx); total += v[j]; }
+    for (int d = 16; d; d >>= 1) total += __shfl_xor_sync(0xffffffffu, total, d);
+    for (int j = 0; j < 16; ++j) v[j] /= total;
+    float selected = 0.f, sr = 0.f, s8 = 0.f;
+    const int count = correct && k < 8 ? 8 : k;
+    for (int rank = 0; rank < count; ++rank) {
+        float best = -INFINITY;
+        int id = ne;
+        for (int j = 0; j < 16; ++j) {
+            const int e = lane + 32 * j;
+            if (e < ne && v[j] > best) { best = v[j]; id = e; }
+        }
+        for (int d = 16; d; d >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, d);
+            const int oi = __shfl_xor_sync(0xffffffffu, id, d);
+            if (other > best || (other == best && oi < id)) { best = other; id = oi; }
+        }
+        if ((id & 31) == lane) v[id / 32] = -INFINITY;
+        if (rank < 8) s8 += best;
+        if (rank < k) {
+            sr += best;
+            if (lane == rank) { selected = best; ids[(size_t)t * k + rank] = id; }
+        }
+    }
+    if (lane < k) {
+        const float alpha = correct ? sr / fmaxf(s8, 1e-8f) : 1.f;
+        weights[(size_t)t * k + lane] = selected / fmaxf(sr, 6.103515625e-5f) * alpha;
+    }
+}
+
+
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
@@ -449,6 +495,18 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     }
 #endif
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
+#if !defined(__HIPCC__)
+    static const int w1_k = [] { const char* v = std::getenv("STRATA_W1_TOP_K"); return v ? std::atoi(v) : 0; }();
+    static const bool w1_correct = [] { const char* v = std::getenv("STRATA_W1_NORM"); return !v || std::atoi(v) != 0; }();
+    if (k == w1_k && k != 8 && k <= 16 && n_expert >= 8 && n_expert <= 512) {
+        w1_route<<<(unsigned)((n_tokens + 7) / 8), dim3(32, 8), 0, (cudaStream_t)stream>>>(
+            logits, n_tokens, n_expert, k, w1_correct, ids, weights);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "W1 router: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) std::exit(1);
+        return;
+    }
+#endif
     if (k > 64) {
         std::fprintf(stderr, "router_top10: k %d exceeds the kernel's 64\n", k);
         std::exit(1);

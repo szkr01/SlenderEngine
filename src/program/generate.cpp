@@ -7114,6 +7114,18 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "slenderengine: %s\n", gerr.c_str());
                     return 1;
                 }
+                if (const char* w1 = std::getenv("STRATA_W1_TOP_K")) {
+                    const std::string requested(w1);
+                    if (g.family != strata::ModelFamily::Qwen4Exp || K != 8 ||
+                        (requested != "4" && requested != "6" && requested != "8" &&
+                         requested != "12" && requested != "16") || std::atoi(w1) > g.n_expert) {
+                        std::fprintf(stderr, "slenderengine: W1 requires qwen4exp trained at top-8 and top-k 4,6,8,12,16\n");
+                        return 1;
+                    }
+                    K = g.n_expert_used = std::atoi(w1);
+                    if (K != 8) o.native_router = false; // bypass fused routers that normalize to the selected k
+                    std::fprintf(stderr, "slenderengine: W1 top-k=%lld (training k=8)\n", (long long) K);
+                }
                 const std::string mismatch = strata::core::compiled_geometry_mismatch(g);
                 if (!mismatch.empty()) {
                     std::fprintf(stderr, "slenderengine: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
